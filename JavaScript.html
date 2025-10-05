@@ -1,0 +1,775 @@
+<script>
+// === [KODE LENGKAP JAVASCRIPT V10.6 - BIG DATA FIX - JAVASCRIPT.HTML] ===
+window.inventoryApp = {};
+
+$(document).ready(function() {
+    // --- State & Cache Aplikasi ---
+    let currentSheet = 'Master Barang';
+    let currentPage = 1;
+    let totalPages = 1;
+    let currentSearchTerm = '';
+    let appCache = {
+        // products: [], // *** DIHAPUS: Tidak lagi memuat semua produk di awal ***
+        productDetailsMap: new Map(), // Akan diisi sesuai kebutuhan oleh Select2
+        companyInfo: {},
+        unitList: [],
+        supplierList: [],
+        recipientList: [],
+        locationList: []
+    };
+    let currentReportData = { data: [], headers: [] };
+    
+    // --- Referensi Elemen jQuery ---
+    const $loader = $('#loader'), $pageTitle = $('#pageTitle'), $dataContainer = $('#dataContainer');
+    const $pagination = $('#paginationControls'), $mainHeaderButtons = $('#main-header-buttons');
+    const $modal = $('#formModal'), $modalContent = $('#formModal .modal-content'), $formContent = $('#formContent');
+    const $searchContainer = $('#search-container');
+
+    // --- Inisialisasi ---
+    setupEventListeners();
+    loadInitialData();
+
+    // --- Fungsi Helper & Wrapper GAS ---
+    function runGAS(funcName, ...args) {
+        showLoader();
+        return new Promise((resolve, reject) => {
+            google.script.run
+                .withSuccessHandler(response => {
+                    hideLoader();
+                    resolve(response);
+                })
+                .withFailureHandler(error => {
+                    hideLoader();
+                    showToast('Error Server: ' + (error.message || 'Unknown error'), 'error');
+                    console.error('GAS Error:', error);
+                    reject(error);
+                })[funcName](...args);
+        });
+    }
+
+    function showLoader() { $loader.show(); }
+    function hideLoader() { $loader.hide(); }
+    function showToast(message, type = 'success') {
+        const toastId = 'toast-' + Date.now();
+        const toast = $(`<div id="${toastId}" class="toast ${type}">${message}</div>`).appendTo('#toast-container');
+        setTimeout(() => toast.addClass('show'), 100);
+        setTimeout(() => {
+            toast.removeClass('show');
+            setTimeout(() => toast.remove(), 500);
+        }, 4000);
+    }
+    function formatCurrency(num) { return new Intl.NumberFormat('id-ID', { style: 'currency', currency: 'IDR', minimumFractionDigits: 0 }).format(num || 0); }
+    function formatDateForDisplay(inputDate) { return !inputDate ? '' : new Date(inputDate).toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' }); }
+
+    // --- FUNGSI INTI & MANAJEMEN DATA ---
+    function loadInitialData() {
+        runGAS('getInitialSetupData').then(data => {
+            if (data.error) {
+                showToast(data.error, 'error');
+                $dataContainer.html('<p>Gagal memuat data awal. Coba refresh halaman.</p>');
+                return;
+            }
+            appCache = { ...appCache, ...data }; // Key 'products' tidak ada di sini, dan itu benar.
+            // appCache.productDetailsMap = new Map(data.products.map(p => [p.id, p])); // *** DIHAPUS ***
+            loadView(currentSheet, 1, true);
+        }).catch(() => showToast('Gagal memuat data awal.', 'error'));
+    }
+
+    function refreshDataAndReloadView() {
+        runGAS('refreshAllCalculations').then(r => {
+            showToast(r.message, r.status);
+            loadInitialData();
+        }).catch(e => showToast(e.message, 'error'));
+    }
+
+    // --- MANAJEMEN TAMPILAN (VIEW) ---
+    function loadView(sheetName, page = 1) {
+        $pageTitle.text(sheetName);
+        updateHeaderButtonsVisibility(sheetName);
+        $pagination.empty();
+        $dataContainer.html('<p>Memuat data...</p>').removeClass('layout-grid');
+        $searchContainer.toggle(sheetName === 'Master Barang');
+        if (sheetName !== 'Master Barang') { currentSearchTerm = ''; $('#search-input').val(''); }
+
+        const viewHandlers = {
+            'Transaksi Masuk': loadGroupedTransactionView,
+            'Transaksi Keluar': loadGroupedTransactionView,
+            'Laporan': generateReportingHubView,
+            'Pengaturan': generateSettingsView,
+        };
+
+        const handler = viewHandlers[sheetName] || loadTableData;
+        handler(sheetName, page);
+    }
+    
+    function updateHeaderButtonsVisibility(sheetName) {
+        const specialPages = ['Laporan', 'Pengaturan'];
+        $mainHeaderButtons.toggle(!specialPages.includes(sheetName));
+
+        if (!specialPages.includes(sheetName)) {
+            const noAddSheets = ['Rekap Stok', 'Stok Opname', 'Laporan Penyesuaian'];
+            const allowedToAdd = !noAddSheets.includes(sheetName);
+             $('#btnAddData').toggle(allowedToAdd);
+
+            $('#btnAddData').off('click').on('click', () => {
+                if (sheetName === 'Master Barang') openModal(sheetName);
+                else if (sheetName === 'Transaksi Masuk') openTransactionModal('in');
+                else if (sheetName === 'Transaksi Keluar') openTransactionModal('out');
+            });
+            
+            $('#btnExportPdf').toggle(sheetName !== 'Master Barang' || !currentSearchTerm);
+        }
+    }
+
+    function loadTableData(sheetName, page) {
+        runGAS('readData', sheetName, page, currentSearchTerm).then(r => {
+            if (r.error) { showToast(r.error, 'error'); $dataContainer.html('<p>Gagal memuat data.</p>'); return; }
+            currentPage = r.currentPage; totalPages = r.totalPages;
+            generateTableView(sheetName, r.data);
+            generatePaginationControls(sheetName, 'table');
+        });
+    }
+
+    function loadGroupedTransactionView(sheetName, page) {
+        runGAS('readGroupedTransactions', sheetName, page).then(r => {
+            if (r.error) { showToast(r.error, 'error'); $dataContainer.html('<p>Gagal memuat transaksi.</p>'); return; }
+            currentPage = r.currentPage; totalPages = r.totalPages;
+            generateGroupedTransactionView(sheetName, r.data);
+            generatePaginationControls(sheetName, 'grouped');
+        });
+    }
+
+    // --- GENERATE HTML FUNCTIONS ---
+    function generateTableView(sheetName, data) {
+        $dataContainer.empty();
+        if (sheetName === 'Stok Opname') {
+             $dataContainer.append(`<div class="opname-header-form" style="display:flex; gap: 20px; margin-bottom: 20px; flex-wrap: wrap;"><div class="form-group"><label for="opname-tanggal">Tanggal Opname</label><input type="date" id="opname-tanggal" value="${new Date().toISOString().split('T')[0]}"></div><div class="form-group"><label for="opname-petugas">Nama Petugas</label><input type="text" id="opname-petugas" placeholder="Masukkan nama petugas"></div></div>`);
+        }
+        if (!data || data.length === 0) {
+            $dataContainer.append('<p style="text-align:center; padding: 20px;">Tidak ada data untuk ditampilkan.</p>');
+            if(currentSearchTerm) $dataContainer.append(`<p style="text-align:center;">Coba kata kunci lain.</p>`);
+            return;
+        }
+        
+        const columnOrder = { 
+            'Master Barang': ['Kode Barang', 'Nama Barang', 'Satuan', 'Lokasi', 'Stok Minimum', 'Stok Awal', 'Stok Saat Ini', 'Harga Beli', 'Harga Jual'],
+            'Rekap Stok': ['Kode Barang', 'Nama Barang', 'Stok Awal', 'Total Masuk', 'Total Keluar', 'Stok Akhir', 'Status'], 
+            'Stok Opname': ['NO', 'Kode Barang', 'Nama Barang', 'Stok Sistem', 'Stok Fisik', 'Selisih', 'Keterangan'], 
+            'Laporan Penyesuaian': ['ID Laporan', 'Tanggal Opname', 'Petugas', 'Kode Barang', 'Nama Barang', 'Stok Sistem', 'Stok Fisik', 'Selisih', 'Keterangan'] 
+        };
+        
+        let headers = columnOrder[sheetName] || Object.keys(data[0]).filter(h => h !== 'ID');
+        let table = $('<table/>'), thead = $('<thead/>').appendTo(table), tbody = $('<tbody/>').appendTo(table);
+        let headerRow = $('<tr/>').appendTo(thead);
+        headers.forEach(h => headerRow.append(`<th>${h}</th>`));
+        if (['Master Barang'].includes(sheetName)) headerRow.append('<th>Aksi</th>');
+
+        data.forEach(rowData => {
+            let row = $(`<tr data-kode="${rowData['Kode Barang']}" data-nama="${rowData['Nama Barang']}" data-sistem="${rowData['Stok Sistem'] || rowData['Stok Saat Ini']}">`).appendTo(tbody);
+            headers.forEach(h => {
+                let value = rowData[h] ?? '';
+                if (h.toLowerCase().includes('harga')) value = formatCurrency(value);
+                
+                if (h === 'Status') {
+                    const statusClass = `status-${(value || '').toString().toLowerCase()}`;
+                    value = `<span class="status-badge ${statusClass}">${value}</span>`;
+                }
+
+                if (sheetName === 'Stok Opname' && ['Stok Fisik', 'Keterangan', 'Selisih'].includes(h)) {
+                    if (h === 'Stok Fisik') row.append(`<td><input type="number" class="opname-input fisik-input" min="0" value=""></td>`);
+                    else if (h === 'Keterangan') row.append(`<td><input type="text" class="opname-input keterangan-input" value=""></td>`);
+                    else if (h === 'Selisih') row.append(`<td class="selisih-cell">0</td>`);
+                } else row.append(`<td>${value}</td>`);
+            });
+            if (['Master Barang'].includes(sheetName)) {
+                $('<td class="action-buttons"></td>')
+                  .append($(`<button class="btn btn-warning btn-sm edit-btn"><i class="fa-solid fa-pencil"></i></button>`).data({sheet: sheetName, row: rowData}))
+                  .append($(`<button class="btn btn-danger btn-sm delete-btn"><i class="fa-solid fa-trash"></i></button>`).data({sheet: sheetName, id: rowData.ID}))
+                  .appendTo(row);
+            }
+        });
+        
+        $dataContainer.append(table);
+
+        if (sheetName === 'Stok Opname' && data.length > 0) {
+            const buttonContainer = $('<div style="margin-top:20px; display:flex; gap:10px;"></div>');
+            buttonContainer.append('<button id="btnSaveChangesOpname" class="btn btn-primary"><i class="fa-solid fa-save icon"></i> Simpan & Sesuaikan</button>');
+            buttonContainer.append('<button id="btnExportOpnamePdf" class="btn btn-danger"><i class="fa-solid fa-file-pdf icon"></i> Export Laporan PDF</button>');
+            $dataContainer.append(buttonContainer);
+        }
+    }
+    
+    function generateGroupedTransactionView(sheetName, data) {
+        $dataContainer.empty();
+        if (!data || data.length === 0) { $dataContainer.append('<p style="text-align:center; padding: 20px;">Belum ada transaksi.</p>'); return; }
+        
+        const pihakLabel = sheetName === 'Transaksi Masuk' ? 'Supplier' : 'Penerima';
+        const headers = ['ID Transaksi', 'Tanggal', pihakLabel, 'Total Nilai', 'Aksi'];
+        let table = $('<table/>'), thead = $('<thead/>').appendTo(table), tbody = $('<tbody/>').appendTo(table);
+        $('<tr/>').appendTo(thead).html(headers.map(h => `<th>${h}</th>`).join(''));
+
+        data.forEach(trx => {
+            const actionButtons = `
+                <button class="btn btn-warning btn-sm edit-trx-btn" data-sheet="${sheetName}" data-id="${trx.id}" title="Edit"><i class="fa-solid fa-pencil"></i></button>
+                <button class="btn btn-danger btn-sm delete-trx-btn" data-sheet="${sheetName}" data-id="${trx.id}" title="Hapus"><i class="fa-solid fa-trash"></i></button>
+                <button class="btn btn-success btn-sm btn-print-invoice" data-sheet="${sheetName}" data-id="${trx.id}" title="Cetak"><i class="fa-solid fa-print"></i></button>
+            `;
+            $('<tr/>').appendTo(tbody).html(`
+                <td>${trx.id}</td>
+                <td>${formatDateForDisplay(trx.tanggal)}</td>
+                <td>${trx.pihak}</td>
+                <td>${formatCurrency(trx.total)}</td>
+                <td class="action-buttons">${actionButtons}</td>
+            `);
+        });
+        $dataContainer.append(table);
+    }
+
+    function generatePaginationControls(sheetName, type) {
+        $pagination.empty(); if (totalPages <= 1) return;
+        $pagination.html(`<button id="prevPage" ${currentPage === 1 ? 'disabled' : ''}><i class="fa-solid fa-chevron-left"></i></button><span>Halaman ${currentPage} dari ${totalPages}</span><button id="nextPage" ${currentPage >= totalPages ? 'disabled' : ''}><i class="fa-solid fa-chevron-right"></i></button>`);
+        
+        const loadFunc = (type === 'table') ? loadTableData : loadGroupedTransactionView;
+        $('#prevPage').on('click', () => loadFunc(sheetName, currentPage - 1));
+        $('#nextPage').on('click', () => loadFunc(sheetName, currentPage + 1));
+    }
+
+    function generateReportingHubView() {
+        $dataContainer.addClass('layout-grid').html(`
+            <div class="content-card">
+                <h3><i class="fa-solid fa-file-invoice icon"></i>Cetak Laporan Lengkap</h3>
+                <div class="static-reports-list">
+                    <button class="btn btn-primary btn-export-static-sheet" data-sheet-to-export="Master Barang">Master Barang</button>
+                    <button class="btn btn-primary btn-export-static-sheet" data-sheet-to-export="Transaksi Masuk">Transaksi Masuk</button>
+                    <button class="btn btn-primary btn-export-static-sheet" data-sheet-to-export="Transaksi Keluar">Transaksi Keluar</button>
+                    <button class="btn btn-primary btn-export-static-sheet" data-sheet-to-export="Rekap Stok">Rekap Stok</button>
+                    <button class="btn btn-primary btn-export-static-sheet" data-sheet-to-export="Laporan Penyesuaian">Laporan Opname</button>
+                </div>
+            </div>
+            <div class="content-card">
+                <h3><i class="fa-solid fa-calendar-alt icon"></i>Laporan Transaksi Periodik</h3>
+                <div class="periodic-report-form">
+                    <div class="form-group"><label>Jenis Laporan</label><select id="report-sheet-name"><option value="Transaksi Masuk">Transaksi Masuk</option><option value="Transaksi Keluar">Transaksi Keluar</option></select></div>
+                    <div class="form-group"><label>Tanggal Mulai</label><input type="date" id="report-start-date" value="${new Date().toISOString().split('T')[0]}"></div>
+                    <div class="form-group"><label>Tanggal Akhir</label><input type="date" id="report-end-date" value="${new Date().toISOString().split('T')[0]}"></div>
+                    <button id="generate-report-btn" class="btn btn-success" style="width:100%"><i class="fa-solid fa-play icon"></i>Tampilkan</button>
+                </div>
+            </div>
+            <div id="reportResultContainer" class="content-card" style="grid-column: 1 / -1; display: none;"></div>
+        `);
+    }
+    
+    function generateSettingsView() {
+        const { companyInfo, unitList, supplierList, recipientList, locationList } = appCache;
+        const renderListItem = (item) => `<li class="setup-list-item" data-name="${item}"><span class="item-name">${item}</span><div class="item-actions"><button class="btn btn-warning btn-sm edit-setup-item-btn" title="Edit"><i class="fa-solid fa-pencil"></i></button><button class="btn btn-danger btn-sm delete-setup-item-btn" title="Hapus"><i class="fa-solid fa-trash-can"></i></button></div></li>`;
+        const createListHtml = (list) => list.length > 0 ? list.map(renderListItem).join('') : '<li class="setup-list-item"><span>Tidak ada data.</span></li>';
+        
+        $dataContainer.addClass('layout-grid').html(`
+            <div class="content-card" style="grid-column: 1 / -1;">
+                <h3><i class="fa-solid fa-building icon"></i>Info Usaha</h3>
+                <div id="company-info-form">
+                    <div class="form-group"><label>Nama Usaha</label><input type="text" id="company-title" placeholder="Nama Usaha" value="${companyInfo.title || ''}"></div>
+                    <div class="form-group"><label>Alamat</label><textarea id="company-address" rows="3" placeholder="Alamat lengkap perusahaan">${companyInfo.address || ''}</textarea></div>
+                    <div class="form-group"><label>No. Telepon</label><input type="tel" id="company-phone" placeholder="0812-xxxx-xxxx" value="${companyInfo.phone || ''}"></div>
+                    <div class="form-group"><label>Email</label><input type="email" id="company-email" placeholder="kontak@perusahaan.com" value="${companyInfo.email || ''}"></div>
+                    <button id="save-company-info-btn" class="btn btn-primary" style="width: 100%;">Simpan Info Usaha</button>
+                </div>
+            </div>
+            <div class="content-card"><h3><i class="fa-solid fa-tags icon"></i>Manajemen Satuan</h3><div class="add-item-form" data-sheet="Setup"><input type="text" class="new-setup-item-input" placeholder="PCS, BOX, LITER"><button class="btn btn-success add-setup-item-btn">Tambah</button></div><ul class="setup-list">${createListHtml(unitList)}</ul></div>
+            <div class="content-card"><h3><i class="fa-solid fa-truck-field icon"></i>Manajemen Supplier</h3><div class="add-item-form" data-sheet="Supplier"><input type="text" class="new-setup-item-input" placeholder="Nama Supplier Baru"><button class="btn btn-success add-setup-item-btn">Tambah</button></div><ul class="setup-list">${createListHtml(supplierList)}</ul></div>
+            <div class="content-card"><h3><i class="fa-solid fa-hand-holding-hand icon"></i>Manajemen Penerima</h3><div class="add-item-form" data-sheet="Penerima"><input type="text" class="new-setup-item-input" placeholder="Nama Penerima Baru"><button class="btn btn-success add-setup-item-btn">Tambah</button></div><ul class="setup-list">${createListHtml(recipientList)}</ul></div>
+            <div class="content-card"><h3><i class="fa-solid fa-map-marker-alt icon"></i>Manajemen Lokasi</h3><div class="add-item-form" data-sheet="Lokasi"><input type="text" class="new-setup-item-input" placeholder="Rak A1, Blok C2"><button class="btn btn-success add-setup-item-btn">Tambah</button></div><ul class="setup-list">${createListHtml(locationList)}</ul></div>
+            <div class="content-card danger-zone" style="grid-column: 1 / -1;"><h3><i class="fa-solid fa-triangle-exclamation icon"></i>Zona Berbahaya</h3><p>Tindakan di bawah ini tidak dapat diurungkan.</p><div class="form-group"><label>Hapus Semua Data</label><select id="delete-sheet-select"><option value="">-- Pilih Data --</option><option value="Master Barang">Data Master Barang</option><option value="Transaksi Masuk">Data Transaksi Masuk</option><option value="Transaksi Keluar">Data Transaksi Keluar</option><option value="Laporan Penyesuaian">Data Laporan Opname</option></select></div><button class="btn btn-danger btn-delete-all">Hapus Data Terpilih</button></div>
+        `);
+    }
+
+    // --- MODAL & FORM FUNCTIONS ---
+    function openModal(sheetName, data = null) {
+        $modalContent.removeClass('modal-lg');
+        $formContent.html(`<form id="dataForm"></form>`);
+        const $dataForm = $('#dataForm');
+        $('#modalTitle').text((data ? 'Edit ' : 'Tambah ') + sheetName.replace('Stok ', ''));
+        createFormFields(sheetName, data, $dataForm);
+        
+        $dataForm.find('.select2-dropdown').select2({ dropdownParent: $modalContent, width: '100%' });
+        
+        $dataForm.off('submit').on('submit', function(e) {
+            e.preventDefault();
+            saveData(sheetName, Object.fromEntries(new FormData(this).entries()), data ? data.ID : null);
+        });
+        $('#formModal').css('display', 'flex');
+    }
+
+    function closeModal() {
+        $('#formModal').hide();
+        $formContent.empty();
+        $('.select2-dropdown').each(function() { if ($(this).data('select2')) $(this).select2('destroy'); });
+    }
+
+    function createFormFields(sheetName, data, $form) {
+        let fields = [];
+        if (sheetName === 'Master Barang') { 
+            fields = [ 
+                { name: 'kodeBarang', label: 'Kode Barang', type: 'text', required: true }, 
+                { name: 'namaBarang', label: 'Nama Barang', type: 'text', required: true }, 
+                { name: 'satuan', label: 'Satuan', type: 'select', options: appCache.unitList, required: true }, 
+                { name: 'lokasi', label: 'Lokasi', type: 'select', options: appCache.locationList }, 
+                { name: 'stokMinimum', label: 'Stok Minimum', type: 'number', required: true, min: 0 },
+                { name: 'stokAwal', label: 'Stok Awal (Manual)', type: 'number', required: true, min: 0, value: 0 },
+                { name: 'hargaBeli', label: 'Harga Beli (Modal)', type: 'number', min: 0 },
+                { name: 'hargaJual', label: 'Harga Jual', type: 'number', min: 0 }
+            ]; 
+        }
+        
+        fields.forEach(f => {
+            const group = $('<div class="form-group"></div>'), label = $(`<label>${f.label}</label>`); group.append(label);
+            let input;
+            if (f.type === 'select') {
+                input = $(`<select class="select2-dropdown" name="${f.name}"></select>`);
+                input.append($(`<option value="">-- Pilih ${f.label} --</option>`));
+                f.options.forEach(opt => {
+                    const value = typeof opt === 'object' ? opt.id : opt;
+                    const text = typeof opt === 'object' ? opt.text : opt;
+                    const dataKey = Object.keys(data || {}).find(k => k.toLowerCase().replace(/ /g, '') === f.name.toLowerCase());
+                    const isSelected = (data && data[dataKey] == value) ? 'selected' : '';
+                    input.append(`<option value="${value}" ${isSelected}>${text}</option>`);
+                });
+            } else { 
+                input = $(`<input type="${f.type}" name="${f.name}">`); 
+                if (f.min !== undefined) input.attr('min', f.min);
+            }
+            if (f.required) input.prop('required', true);
+
+            const dataKey = Object.keys(data || {}).find(k => k.toLowerCase().replace(/ /g, '') === f.name.toLowerCase());
+            input.val( (data && data[dataKey] !== undefined) ? data[dataKey] : (f.value !== undefined ? f.value : '') );
+            
+            group.append(input);
+            $form.append(group);
+        });
+        $form.append($('<button type="submit" id="form-submit-btn" class="btn btn-primary" style="width:100%; margin-top:10px;">Simpan</button>'));
+    }
+
+    function saveData(sheetName, formData, id) {
+        const func = id ? 'updateData' : 'addData';
+        if (id) formData.ID = id;
+        runGAS(func, sheetName, formData).then(r => {
+            showToast(r.message, r.status);
+            if (r.status === 'success') { 
+                closeModal();
+                loadInitialData();
+            }
+        });
+    }
+
+    function deleteData(sheetName, id) {
+        if (!confirm('Yakin ingin menghapus data ini secara permanen?')) return;
+        runGAS('deleteData', sheetName, id).then(r => {
+            showToast(r.message, r.status);
+            if (r.status === 'success') {
+                loadInitialData();
+            }
+        });
+    }
+    
+    // *** PERUBAHAN BESAR DIMULAI DI SINI ***
+    function openTransactionModal(type, data = null) {
+        const isEdit = data !== null;
+        const title = (isEdit ? 'Edit' : 'Buat') + ` Transaksi ${type === 'in' ? 'Masuk' : 'Keluar'}`;
+        const pihakLabel = type === 'in' ? 'Supplier' : 'Penerima';
+        const pihakList = type === 'in' ? appCache.supplierList : appCache.recipientList;
+        $modalContent.addClass('modal-lg');
+        $('#modalTitle').text(title);
+        
+        let formHtml = `<form id="transactionForm">
+            ${isEdit ? `<input type="hidden" name="id" value="${data.header.id}">` : ''}
+            <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 20px;">
+                <div class="form-group"><label>Tanggal</label><input type="date" name="tanggal" required value="${isEdit ? data.header.tanggal : new Date().toISOString().split('T')[0]}"></div>
+                <div class="form-group"><label>${pihakLabel}</label><select name="pihak" id="pihak-select" required><option></option>${pihakList.map(p => `<option value="${p}">${p}</option>`).join('')}</select></div>
+                <div class="form-group" style="grid-column: 1 / -1;"><label>Keterangan</label><textarea name="keterangan" rows="2">${isEdit ? data.header.keterangan || '' : ''}</textarea></div>
+            </div><hr>
+            <h4>Item Transaksi</h4>
+            <div style="overflow-x: auto;">
+                <table id="transaction-items-table" style="white-space:normal;">
+                     <thead><tr><th style="width: 40%;">Produk</th><th style="width: 20%;">Jumlah</th><th style="width: 20%;">Harga Satuan</th><th style="width: 15%;">Total</th><th style="width: 5%;">Aksi</th></tr></thead>
+                    <tbody></tbody>
+                </table>
+            </div>
+            <button type="button" id="add-item-row-btn" class="btn btn-success btn-sm" style="margin-top: 10px;"><i class="fa-solid fa-plus icon"></i>Tambah Item</button>
+            <div class="grand-total-section">Grand Total: <span id="grand-total-display">${formatCurrency(0)}</span></div>
+            <button type="submit" class="btn btn-primary" style="width:100%; margin-top:20px; padding: 12px; font-size: 1.1rem">${isEdit ? 'Update Transaksi' : 'Simpan Transaksi'}</button>
+        </form>`;
+        
+        $formContent.html(formHtml);
+        $('#pihak-select').select2({ dropdownParent: $modalContent, width: '100%', placeholder: 'Pilih atau ketik nama baru', tags: true });
+
+        if (isEdit) {
+            if (data.header.pihak && !pihakList.includes(data.header.pihak)) {
+                $('#pihak-select').append(new Option(data.header.pihak, data.header.pihak, true, true));
+            }
+            $('#pihak-select').val(data.header.pihak).trigger('change');
+            data.items.forEach(item => {
+                const newRow = inventoryApp.addTransactionItemRow(false); // Jangan inisialisasi Select2 dulu
+                
+                // Simpan detail item yang diketahui ke dalam cache
+                appCache.productDetailsMap.set(item.kode, item);
+                
+                // Buat dan tambahkan opsi yang sudah dipilih agar Select2 bisa menampilkannya
+                const option = new Option(`${item.kode} - ${item.nama}`, item.kode, true, true);
+                newRow.find('.item-product-select').append(option).trigger('change');
+                
+                newRow.find('.item-jumlah-input').val(item.jumlah);
+                newRow.find('.item-harga-input').val(item.harga);
+                
+                // Sekarang inisialisasi Select2 untuk baris ini dan isi field lainnya
+                inventoryApp.initProductSelect2(newRow.find('.item-product-select'));
+                inventoryApp.populateTransactionItemRow(newRow.find('.item-product-select'));
+            });
+            inventoryApp.updateGrandTotal();
+        } else {
+            inventoryApp.addTransactionItemRow(true); // Tambah baris pertama dan inisialisasi Select2
+        }
+        $('#formModal').css('display', 'flex');
+    }
+
+    function setupEventListeners() {
+        $(document).on('click', '.nav-btn', function() {
+            currentSheet = $(this).data('sheet'); currentPage = 1;
+            $('.nav-btn.active').removeClass('active'); $(this).addClass('active');
+            loadView(currentSheet);
+        });
+        $mainHeaderButtons.on('click', '#btnRefreshData', refreshDataAndReloadView);
+        $mainHeaderButtons.on('click', '#btnExportPdf', () => exportSheet(currentSheet));
+        $('#search-form').on('submit', e => { e.preventDefault(); currentSearchTerm = $('#search-input').val(); currentPage = 1; loadTableData(currentSheet, currentPage); });
+        $('#clear-search-btn').on('click', () => { if (currentSearchTerm === '') return; currentSearchTerm = ''; $('#search-input').val(''); currentPage = 1; loadTableData(currentSheet, currentPage); });
+        $dataContainer
+            .on('click', '.edit-btn', function() { openModal($(this).data('sheet'), $(this).data('row')); })
+            .on('click', '.delete-btn', function() { deleteData($(this).data('sheet'), $(this).data('id')); })
+            .on('click', '.edit-trx-btn', function() { handleEditTransaction($(this).data('sheet'), $(this).data('id')); })
+            .on('click', '.delete-trx-btn', function() { handleDeleteTransaction($(this).data('sheet'), $(this).data('id')); })
+            .on('click', '.btn-print-invoice', function() { exportTransactionInvoice($(this).data('sheet'), $(this).data('id')); })
+            .on('click', '#generate-report-btn', generatePeriodicReport)
+            .on('click', '#btnExportDynamicPdf', exportDynamicReport)
+            .on('click', '.btn-export-static-sheet', function() { exportSheet($(this).data('sheet-to-export')); })
+            .on('click', '#save-company-info-btn', saveCompanyInfo)
+            .on('click', '.add-setup-item-btn', handleAddSetupItem)
+            .on('click', '.edit-setup-item-btn', handleEditSetupItem)
+            .on('click', '.save-edit-setup-item-btn', handleSaveEditSetupItem)
+            .on('click', '.cancel-edit-setup-item-btn', handleCancelEditSetupItem)
+            .on('click', '.delete-setup-item-btn', handleDeleteSetupItem)
+            .on('click', '.btn-delete-all', handleDeleteAllData)
+            .on('click', '#btnSaveChangesOpname', saveStokOpnameData)
+            .on('click', '#btnExportOpnamePdf', exportStokOpname)
+            .on('input', '.fisik-input', function() { inventoryApp.calculateSelisih(this); });
+        $(document).on('click', '.modal, .close-btn', function(e) { if (e.target === this) closeModal(); });
+        
+        // *** EVENT LISTENER MODAL YANG DIPERBARUI ***
+        $modalContent.on('click', '#add-item-row-btn', () => {
+            inventoryApp.addTransactionItemRow(true); // Disederhanakan
+        });
+        $modalContent.on('click', '.remove-item-row-btn', function() { $(this).closest('tr').remove(); inventoryApp.updateGrandTotal(); });
+        $modalContent.on('change', '.item-product-select', function() { inventoryApp.populateTransactionItemRow(this); });
+        $modalContent.on('input', '.item-jumlah-input', function() { inventoryApp.validateStock(this); inventoryApp.updateGrandTotal(); });
+        $modalContent.on('input', '.item-harga-input', () => inventoryApp.updateGrandTotal());
+        $modalContent.on('submit', '#transactionForm', e => { e.preventDefault(); inventoryApp.saveTransaction(); });
+    }
+    
+    Object.assign(window.inventoryApp, {
+        calculateSelisih: (el) => {
+            const row = $(el).closest('tr'), sistem = parseFloat(row.data('sistem')) || 0;
+            const selisihCell = row.find('.selisih-cell'), fisik = parseFloat($(el).val()) || 0;
+            const selisih = fisik - sistem;
+            selisihCell.text(selisih).css('color', selisih < 0 ? 'red' : (selisih > 0 ? 'green' : 'inherit'));
+        },
+        // *** FUNGSI inventoryApp YANG BARU/DIUBAH ***
+        addTransactionItemRow: (initSelect2 = true) => {
+            const newRow = $(`<tr class="item-row">
+                <td><select class="item-product-select" style="width:100%"><option></option></select></td>
+                <td><input type="number" class="item-jumlah-input" min="1" value="1"><small class="stock-info" style="color: #6c757d; display: block;"></small></td>
+                <td><input type="number" class="item-harga-input" min="0" step="any"></td>
+                <td class="total-price-cell">${formatCurrency(0)}</td>
+                <td><button type="button" class="btn btn-danger btn-sm remove-item-row-btn"><i class="fa-solid fa-trash-can"></i></button></td>
+            </tr>`);
+            $('#transaction-items-table tbody').append(newRow);
+            if (initSelect2) {
+                inventoryApp.initProductSelect2(newRow.find('.item-product-select'));
+            }
+            return newRow;
+        },
+        initProductSelect2: (element) => {
+            $(element).select2({
+                dropdownParent: $modalContent,
+                placeholder: '-- Cari Kode atau Nama Produk --',
+                ajax: {
+                    transport: function(params, success, failure) {
+                        const { term } = params.data;
+                        google.script.run
+                            .withSuccessHandler(data => {
+                                if (data.error) {
+                                    failure(data.error);
+                                } else {
+                                    // Simpan detail dari semua produk yang diambil ke cache untuk digunakan nanti
+                                    data.results.forEach(p => appCache.productDetailsMap.set(p.id, p));
+                                    success(data);
+                                }
+                            })
+                            .withFailureHandler(failure)
+                            .searchProducts(term);
+                    },
+                    processResults: data => ({ results: data.results }),
+                    cache: true
+                }
+            });
+        },
+        populateTransactionItemRow: (selectElement) => {
+            const row = $(selectElement).closest('tr');
+            const selectedData = $(selectElement).select2('data')[0];
+            const type = ($('#modalTitle').text().includes('Masuk')) ? 'in' : 'out';
+
+            row.find('.stock-info').text('');
+            if (selectedData && selectedData.id) {
+                const details = appCache.productDetailsMap.get(selectedData.id);
+                if (details) {
+                     row.find('.item-harga-input').val(type === 'in' ? details.hargaBeli : details.hargaJual);
+                     row.find('.item-jumlah-input').data('stok', details.stok); 
+                     if (type === 'out') {
+                         row.find('.stock-info').text(`Stok: ${details.stok}`);
+                     }
+                }
+            } else {
+                row.find('.item-harga-input').val('');
+                row.find('.item-jumlah-input').data('stok', 0);
+            }
+            inventoryApp.validateStock(row.find('.item-jumlah-input'));
+            inventoryApp.updateGrandTotal();
+        },
+        validateStock: (jumlahInput) => {
+            const $input = $(jumlahInput);
+            const type = ($('#modalTitle').text().includes('Masuk')) ? 'in' : 'out';
+            if (type === 'out') {
+                const jumlah = parseFloat($input.val()) || 0;
+                const stok = parseFloat($input.data('stok')) || 0;
+                $input.css('border-color', jumlah > stok ? 'red' : '');
+            } else {
+                $input.css('border-color', '');
+            }
+        },
+        updateGrandTotal: () => {
+            let grandTotal = 0;
+            $('#transaction-items-table tbody tr').each(function() {
+                const row = $(this), jumlah = parseFloat(row.find('.item-jumlah-input').val()) || 0, harga = parseFloat(row.find('.item-harga-input').val()) || 0, total = jumlah * harga;
+                row.find('.total-price-cell').text(formatCurrency(total));
+                grandTotal += total;
+            });
+            $('#grand-total-display').text(formatCurrency(grandTotal));
+        },
+        saveTransaction: () => {
+            const form = $('#transactionForm'), type = ($('#modalTitle').text().includes('Masuk')) ? 'in' : 'out';
+            const transactionData = { id: form.find('input[name="id"]').val() || null, tanggal: form.find('input[name="tanggal"]').val(), pihak: form.find('select[name="pihak"]').val(), keterangan: form.find('textarea[name="keterangan"]').val(), items: [] };
+            if (!transactionData.tanggal || !transactionData.pihak) { showToast('Tanggal dan Pihak harus diisi', 'error'); return; }
+            let isValid = true;
+            let stockErrorFound = false;
+            $('#transaction-items-table tbody tr').each(function() {
+                if (!isValid) return;
+                const row = $(this), select = row.find('.item-product-select');
+                const selectedData = select.select2('data')[0];
+                if (!selectedData || !selectedData.id) { isValid = false; return; }
+
+                const details = appCache.productDetailsMap.get(selectedData.id);
+                const item = {
+                    kode: details.id, nama: details.nama, jumlah: parseFloat(row.find('.item-jumlah-input').val()) || 0,
+                    satuan: details.satuan, harga: parseFloat(row.find('.item-harga-input').val()) || 0,
+                };
+                item.total = item.jumlah * item.harga;
+                if (!item.kode || item.jumlah <= 0) { isValid = false; return; }
+                if (type === 'out') {
+                    const stokSaatIni = parseFloat(row.find('.item-jumlah-input').data('stok')) || 0;
+                    if (item.jumlah > stokSaatIni) {
+                        if (!stockErrorFound) {
+                            showToast(`Jumlah keluar untuk "${item.nama}" melebihi stok yang ada (Stok: ${stokSaatIni})`, 'error');
+                            stockErrorFound = true;
+                        }
+                        isValid = false;
+                        row.find('.item-jumlah-input').css('border-color', 'red').focus();
+                    }
+                }
+                transactionData.items.push(item);
+            });
+            if (!isValid) { 
+                if (!stockErrorFound) { showToast('Periksa kembali item Anda. Pastikan produk dipilih dan jumlah lebih dari 0.', 'error'); }
+                return; 
+            }
+            if (transactionData.items.length === 0) { showToast('Tambahkan minimal satu item.', 'error'); return; }
+            runGAS('saveOrUpdateTransaction', type, transactionData).then(r => {
+                showToast(r.message, r.status);
+                if (r.status === 'success') { closeModal(); loadInitialData(); }
+            });
+        }
+    });
+
+    function handleEditTransaction(sheetName, transactionId) {
+        runGAS('getTransactionDetails', sheetName, transactionId)
+        .then(data => {
+            if (data.error) showToast(data.error, 'error');
+            else openTransactionModal(sheetName === 'Transaksi Masuk' ? 'in' : 'out', data);
+        });
+    }
+
+    function handleDeleteTransaction(sheetName, transactionId) {
+        if (confirm(`Yakin ingin menghapus seluruh transaksi dengan ID: ${transactionId}? Stok akan dikembalikan.`)) {
+            runGAS('deleteTransaction', sheetName, transactionId)
+            .then(r => {
+                showToast(r.message, r.status);
+                if (r.status === 'success') loadInitialData();
+            });
+        }
+    }
+    
+    function exportSheet(sheetName) { runGAS('exportSheetToPdf', sheetName).then(handlePdfResult).catch(e => showToast(e.message, 'error')); }
+    function exportTransactionInvoice(sheetName, transactionId) { runGAS('exportTransactionToPdf', sheetName, transactionId).then(handlePdfResult).catch(e => showToast(e.message, 'error')); }
+    
+    function exportDynamicReport() {
+        if (!currentReportData.data || currentReportData.data.length === 0) { showToast('Tidak ada data untuk diekspor.', 'error'); return; }
+        const dateRangeString = `Periode: ${formatDateForDisplay($('#report-start-date').val())} - ${formatDateForDisplay($('#report-end-date').val())}`;
+        const reportDetails = { title: `Laporan ${$('#report-sheet-name').val()} Periodik`, headers: currentReportData.headers, data: currentReportData.data, dateRange: dateRangeString };
+        runGAS('exportReportToPdf', reportDetails).then(handlePdfResult).catch(e => showToast(e.message, 'error'));
+    }
+    
+    function handlePdfResult(r) {
+        if (r.error) { showToast('Gagal membuat PDF: ' + r.error, 'error'); } 
+        else {
+            const link = document.createElement('a');
+            link.href = `data:${r.mimeType};base64,${r.fileContent}`;
+            link.download = r.fileName;
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+        }
+    }
+
+    function generatePeriodicReport() {
+        const sheetName = $('#report-sheet-name').val(), startDate = $('#report-start-date').val(), endDate = $('#report-end-date').val();
+        if (!startDate || !endDate || new Date(endDate) < new Date(startDate)) { showToast('Periode tanggal tidak valid!', 'error'); return; }
+        runGAS('generateTransactionReport', { sheetName, startDate, endDate }).then(r => {
+            if (r.error) { showToast(r.error, 'error'); return; }
+            currentReportData = r;
+            const container = $('#reportResultContainer');
+            if (!r.data || r.data.length === 0) {
+                container.html('<h3>Hasil Laporan</h3><p>Tidak ada data transaksi untuk periode ini.</p>').show(); return;
+            }
+            let table = '<table><thead><tr>' + r.headers.map(h => `<th>${h}</th>`).join('') + '</tr></thead><tbody>';
+            r.data.forEach(row => {
+                table += '<tr>' + row.map((cell, index) => {
+                    let value = cell ?? '';
+                    if (r.headers[index].toLowerCase().includes('harga')) value = formatCurrency(value);
+                    return `<td>${value}</td>`;
+                }).join('') + '</tr>';
+            });
+            table += '</tbody></table>';
+            const exportButton = '<button id="btnExportDynamicPdf" class="btn btn-danger" style="margin-top:10px;"><i class="fa-solid fa-file-pdf icon"></i>Export PDF</button>';
+            container.html(`<h3>Hasil Laporan</h3>` + exportButton + table).show();
+        });
+    }
+
+    function saveStokOpnameData() {
+        const tanggal = $('#opname-tanggal').val(), petugas = $('#opname-petugas').val();
+        if (!tanggal || !petugas) { showToast('Tanggal dan Petugas wajib diisi!', 'error'); return; }
+        const opnameData = [];
+        $('#dataContainer tbody tr').each(function() {
+            const row = $(this), fisikInput = row.find('.fisik-input');
+            if (fisikInput.length) { opnameData.push({ kode: row.data('kode'), nama: row.data('nama'), sistem: row.data('sistem'), fisik: fisikInput.val() || 0, keterangan: row.find('.keterangan-input').val() }); }
+        });
+        runGAS('saveStokOpnameData', { tanggal, petugas, data: opnameData }).then(r => {
+            showToast(r.message, r.status);
+            if(r.status === 'success') loadInitialData();
+        });
+    }
+
+    function exportStokOpname() {
+        const tanggal = $('#opname-tanggal').val(), petugas = $('#opname-petugas').val();
+        if (!tanggal || !petugas) { showToast('Tanggal dan Petugas wajib diisi untuk export!', 'error'); return; }
+        const opnameData = [];
+        $('#dataContainer tbody tr').each(function() {
+            const row = $(this), fisikInput = row.find('.fisik-input'), sistem = parseFloat(row.data('sistem')) || 0, fisik = parseFloat(fisikInput.val()) || 0;
+            if (fisikInput.length) { opnameData.push({ kode: row.data('kode'), nama: row.data('nama'), sistem: sistem, fisik: fisik, selisih: fisik - sistem, keterangan: row.find('.keterangan-input').val() }); }
+        });
+        if (opnameData.length === 0) { showToast('Tidak ada data untuk diekspor.', 'error'); return; }
+        runGAS('exportStokOpnameToPdf', { tanggal, petugas, data: opnameData }).then(handlePdfResult).catch(e => showToast(e.message, 'error'));
+    }
+
+    function saveCompanyInfo() {
+        const companyInfo = {
+            title: $('#company-title').val(),
+            address: $('#company-address').val(),
+            phone: $('#company-phone').val(),
+            email: $('#company-email').val()
+        };
+        runGAS('saveCompanyInfo', companyInfo).then(r => {
+            showToast(r.message, r.status);
+            if (r.status === 'success') loadInitialData();
+        });
+    }
+
+    function handleAddSetupItem(e) {
+        const $form = $(e.currentTarget).closest('.add-item-form'), sheetName = $form.data('sheet'), $input = $form.find('.new-setup-item-input'), itemName = $input.val().trim();
+        if (!itemName) { showToast('Nama item tidak boleh kosong.', 'error'); return; }
+        runGAS('addSetupItem', sheetName, itemName).then(r => {
+            showToast(r.message, r.status);
+            if (r.status === 'success') loadInitialData();
+        });
+    }
+
+    function handleEditSetupItem(e) {
+        const $li = $(e.currentTarget).closest('.setup-list-item'), oldName = $li.data('name');
+        $('.setup-list-item.editing').each(function() { handleCancelEditSetupItem({ currentTarget: $(this).find('.cancel-edit-setup-item-btn')[0] }); });
+        $li.addClass('editing').html(`<input type="text" class="edit-item-input" value="${oldName}"><div class="item-actions"><button class="btn btn-success btn-sm save-edit-setup-item-btn" title="Simpan"><i class="fa-solid fa-check"></i></button><button class="btn btn-danger btn-sm cancel-edit-setup-item-btn" title="Batal"><i class="fa-solid fa-times"></i></button></div>`);
+        $li.find('.edit-item-input').focus();
+    }
+
+    function handleSaveEditSetupItem(e) {
+        const $li = $(e.currentTarget).closest('.setup-list-item'), oldName = $li.data('name'), newName = $li.find('.edit-item-input').val().trim(), sheetName = $li.closest('.content-card').find('.add-item-form').data('sheet');
+        if (!newName) { showToast('Nama baru tidak boleh kosong.', 'error'); return; }
+        if (oldName === newName) { handleCancelEditSetupItem({ currentTarget: $li.find('.cancel-edit-setup-item-btn')[0] }); return; }
+        runGAS('updateSetupItem', sheetName, oldName, newName).then(r => {
+            showToast(r.message, r.status);
+            loadInitialData();
+        });
+    }
+
+    function handleCancelEditSetupItem(e) {
+        const $li = $(e.currentTarget).closest('.setup-list-item'), oldName = $li.data('name');
+        $li.removeClass('editing').html(`<span class="item-name">${oldName}</span><div class="item-actions"><button class="btn btn-warning btn-sm edit-setup-item-btn" title="Edit"><i class="fa-solid fa-pencil"></i></button><button class="btn btn-danger btn-sm delete-setup-item-btn" title="Hapus"><i class="fa-solid fa-trash-can"></i></button></div>`);
+    }
+
+    function handleDeleteSetupItem(e) {
+        const $button = $(e.currentTarget), itemName = $button.closest('.setup-list-item').data('name'), sheetName = $button.closest('.content-card').find('.add-item-form').data('sheet');
+        if (!confirm(`Yakin ingin menghapus "${itemName}"?`)) return;
+        runGAS('deleteSetupItem', sheetName, itemName).then(r => {
+            showToast(r.message, r.status);
+            if (r.status === 'success') loadInitialData();
+        });
+    }
+
+    function handleDeleteAllData() {
+        const sheetToDelete = $('#delete-sheet-select').val();
+        if (!sheetToDelete) { showToast('Pilih jenis data yang akan dihapus.', 'error'); return; }
+        let confirmationText, functionToCall, expectedConfirmation, params;
+        if (sheetToDelete === 'Master Barang') {
+            confirmationText = `ANDA YAKIN? Ini akan menghapus SEMUA "Master Barang" dan mereset stok. Tindakan ini SANGAT BERBAHAYA.\n\nKetik "HAPUS MASTER" untuk konfirmasi.`;
+            functionToCall = 'deleteAllMasterData';
+            expectedConfirmation = "HAPUS MASTER";
+            params = [];
+        } else {
+            confirmationText = `Ini akan menghapus SEMUA data di "${sheetToDelete}".\n\nKetik "HAPUS" untuk konfirmasi.`;
+            functionToCall = 'deleteAllTransactionalData';
+            expectedConfirmation = "HAPUS";
+            params = [sheetToDelete];
+        }
+        const confirmation = prompt(confirmationText);
+        if (confirmation !== expectedConfirmation) { showToast('Operasi dibatalkan.', 'warning'); return; }
+        runGAS(functionToCall, ...params).then(r => {
+            showToast(r.message, r.status);
+            if (r.status === 'success') loadInitialData();
+        });
+    }
+});
+</script>
